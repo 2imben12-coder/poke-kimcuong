@@ -260,49 +260,13 @@ jobs:
         run: |
           set -euo pipefail
           NSP_DIR="$WORK_ROOT/nsp"
+          KEYS_DIR="$WORK_ROOT/keys_dl"
           KEYS_FILE="$WORK_ROOT/prod.keys"
-          mkdir -p "$NSP_DIR"
+          mkdir -p "$NSP_DIR" "$KEYS_DIR"
 
           trim_str() {
             printf '%s' "$1" | tr -d '\r\n' | sed 's/^[[:space:]]*//;s/[[:space:]]*$//'
           }
-
-          BASE_URL="$(trim_str "${INPUT_BASE_URL:-${SECRET_BASE_URL:-}}")"
-          UPDATE_URL="$(trim_str "${INPUT_UPDATE_URL:-${SECRET_UPDATE_URL:-}}")"
-          DLC_URL="$(trim_str "${SECRET_DLC_URL:-}")"
-
-          if [ -z "$BASE_URL" ]; then
-            echo "Error: Thiếu Secret BASE_URL (hoặc input base_url)!"
-            exit 1
-          fi
-          if [ -z "$UPDATE_URL" ]; then
-            echo "Error: Thiếu Secret UPDATE_URL (Pokemon Brilliant Diamond cần Update 1.3.0 / v393216)!"
-            exit 1
-          fi
-
-          # Prepare prod.keys (supports raw secret, base64 secret, or URL)
-          if [ -n "${PROD_KEYS:-}" ]; then
-            if printf '%s' "$PROD_KEYS" | grep -Eq '^https?://'; then
-              curl -fsSL "$(trim_str "$PROD_KEYS")" -o "$KEYS_FILE"
-            else
-              printf '%s\n' "$PROD_KEYS" > "$KEYS_FILE"
-            fi
-          elif [ -n "${PROD_KEYS_B64:-}" ]; then
-            printf '%s' "$PROD_KEYS_B64" | tr -d '\r\n ' | base64 --decode > "$KEYS_FILE"
-          else
-            echo "Error: Thiếu Secret PROD_KEYS hoặc PROD_KEYS_B64!"
-            exit 1
-          fi
-
-          python3 - "$KEYS_FILE" <<'PYEOF'
-          import sys
-          p = sys.argv[1]
-          lines = [l.strip() for l in open(p, "r", encoding="utf-8", errors="ignore") if "=" in l and not l.strip().startswith("#")]
-          if len(lines) < 20:
-              raise SystemExit(f"Error: prod.keys chỉ có {len(lines)} dòng hợp lệ — kiểm tra lại Secret PROD_KEYS!")
-          open(p, "w", encoding="utf-8").write("\n".join(lines) + "\n")
-          print(f"Loaded {len(lines)} keys into prod.keys")
-          PYEOF
 
           download_file() {
             local raw_url="$1"
@@ -342,6 +306,76 @@ jobs:
               fi
             done
           }
+
+          BASE_URL="$(trim_str "${INPUT_BASE_URL:-${SECRET_BASE_URL:-}}")"
+          UPDATE_URL="$(trim_str "${INPUT_UPDATE_URL:-${SECRET_UPDATE_URL:-}}")"
+          DLC_URL="$(trim_str "${SECRET_DLC_URL:-}")"
+
+          if [ -z "$BASE_URL" ]; then
+            echo "Error: Thiếu Secret BASE_URL (hoặc input base_url)!"
+            exit 1
+          fi
+          if [ -z "$UPDATE_URL" ]; then
+            echo "Error: Thiếu Secret UPDATE_URL (Pokemon Brilliant Diamond cần Update 1.3.0 / v393216)!"
+            exit 1
+          fi
+
+          # Prepare prod.keys (supports Gofile/Drive/Direct URL, raw multi-line, single-line mobile paste, or Base64)
+          RAW_KEYS_FILE="$WORK_ROOT/prod_raw.txt"
+          if [ -n "${PROD_KEYS:-}" ]; then
+            KEYS_TRIMMED="$(trim_str "$PROD_KEYS")"
+            if printf '%s' "$KEYS_TRIMMED" | grep -Eq '^https?://'; then
+              download_file "$KEYS_TRIMMED" "$KEYS_DIR" "PROD_KEYS"
+              DL_KEY="$(find "$KEYS_DIR" -type f | head -n 1)"
+              cp -f "$DL_KEY" "$RAW_KEYS_FILE"
+            else
+              printf '%s\n' "$PROD_KEYS" > "$RAW_KEYS_FILE"
+            fi
+          elif [ -n "${PROD_KEYS_B64:-}" ]; then
+            printf '%s' "$PROD_KEYS_B64" | tr -d '\r\n ' | base64 --decode > "$RAW_KEYS_FILE"
+          else
+            echo "Error: Thiếu Secret PROD_KEYS hoặc PROD_KEYS_B64!"
+            exit 1
+          fi
+
+          # Smart Python prod.keys parser: auto-handles Base64 pasted in PROD_KEYS + collapsed single-line pastes
+          python3 - "$RAW_KEYS_FILE" "$KEYS_FILE" <<'PYEOF'
+          import base64, re, sys
+
+          raw_path, out_path = sys.argv[1], sys.argv[2]
+          raw = open(raw_path, "r", encoding="utf-8", errors="ignore").read().strip()
+
+          def extract_pairs(text):
+              return re.findall(r'([a-zA-Z0-9_]+)\s*=\s*([0-9a-fA-F]{16,})', text)
+
+          pairs = extract_pairs(raw)
+          if len(pairs) < 20:
+              # Try Base64 decoding in case Base64 was pasted directly into PROD_KEYS
+              compact = re.sub(r'\s+', '', raw)
+              try:
+                  decoded = base64.b64decode(compact).decode("utf-8", errors="ignore")
+                  decoded_pairs = extract_pairs(decoded)
+                  if len(decoded_pairs) > len(pairs):
+                      pairs = decoded_pairs
+              except Exception:
+                  pass
+
+          if len(pairs) < 20:
+              raise SystemExit(
+                  f"Error: Chỉ tìm thấy {len(pairs)} key hợp lệ trong PROD_KEYS. "
+                  "Hãy kiểm tra lại Secret PROD_KEYS (dán nguyên nội dung prod.keys, Base64, hoặc link Gofile/Drive trực tiếp)."
+              )
+
+          seen = {}
+          for k, v in pairs:
+              seen[k.lower()] = v.lower()
+
+          with open(out_path, "w", encoding="utf-8") as f:
+              for k, v in seen.items():
+                  f.write(f"{k} = {v}\n")
+
+          print(f"Parsed {len(seen)} unique keys into {out_path}")
+          PYEOF
 
           download_file "$BASE_URL" "$NSP_DIR/base" "BASE"
           download_file "$UPDATE_URL" "$NSP_DIR/update" "UPDATE 1.3.0"
