@@ -4,15 +4,17 @@ on:
   workflow_dispatch:
     inputs:
       base_url:
-        description: "Link Base NSP/XCI (Gofile / Google Drive / Direct URL)"
-        required: true
+        description: "Ghi đè BASE_URL (để trống sẽ tự lấy từ Secret BASE_URL)"
+        required: false
+        default: ""
         type: string
       update_url:
-        description: "Link Update 1.3.0 (v393216) NSP (Gofile / Google Drive / Direct URL)"
-        required: true
+        description: "Ghi đè UPDATE_URL (để trống sẽ tự lấy từ Secret UPDATE_URL)"
+        required: false
+        default: ""
         type: string
       gofile_folder_id:
-        description: "Gofile Folder ID (tuỳ chọn, để trống sẽ tự tạo link mới)"
+        description: "Gofile Folder ID (để trống sẽ lấy Secret GOFILE_FOLDER_ID hoặc tự tạo mới)"
         required: false
         default: ""
         type: string
@@ -85,34 +87,51 @@ jobs:
               fi
             fi
           fi
-          xcrun -f metal || echo "Warning: xcrun -f metal not found, will rely on --allow-other-metal if supported"
+          xcrun -f metal || echo "Warning: xcrun -f metal not found, will rely on --allow-other-metal"
 
       - name: 3. Install required build & download tools
         run: |
           set -euo pipefail
           MISSING=""
-          for pkg in xcodegen zstd spirv-cross glslang aria2 jq; do
-            if ! command -v "$pkg" >/dev/null 2>&1 && ! brew list --formula "$pkg" >/dev/null 2>&1; then
+          for pkg in xcodegen zstd spirv-cross glslang aria2 jq libvpx; do
+            if ! brew list --formula "$pkg" >/dev/null 2>&1; then
               MISSING="$MISSING $pkg"
             fi
           done
+          if ! command -v 7z >/dev/null 2>&1; then
+            MISSING="$MISSING p7zip"
+          fi
           if [ -n "$MISSING" ]; then
             echo "Installing missing Homebrew packages:$MISSING"
             brew install $MISSING
           fi
 
-          python3 -m pip install --break-system-packages --quiet gdown requests
+          python3 -m pip install --break-system-packages --quiet \
+            gdown requests zstandard lz4 pycryptodome
+
           if [ ! -d "$HOME/gofile-downloader" ]; then
             git clone --depth 1 https://github.com/ltsdw/gofile-downloader.git "$HOME/gofile-downloader"
           fi
-          python3 -m pip install --break-system-packages --quiet -r "$HOME/gofile-downloader/requirements.txt" || true
+          if [ -f "$HOME/gofile-downloader/requirements.txt" ]; then
+            python3 -m pip install --break-system-packages --quiet -r "$HOME/gofile-downloader/requirements.txt" || true
+          fi
 
-      - name: 4. Clone NX2Apple / nxnative engine
+      - name: 4. Clone NX2Apple & sync nxnative engine
         run: |
           set -euo pipefail
+          git config --global user.name "MiaoBuild"
+          git config --global user.email "miaobuild@users.noreply.github.com"
+          git config --global advice.detachedHead false
+
           WORK_ROOT="$RUNNER_TEMP/work"
           mkdir -p "$WORK_ROOT"
           git clone --depth 1 --recurse-submodules "https://github.com/${{ inputs.engine_repo }}.git" "$WORK_ROOT/repo"
+
+          # NX2Apple keeps nxnative out-of-tree and hydrates engine/ via tools/engine.py sync
+          if [ -f "$WORK_ROOT/repo/tools/engine.py" ] && [ ! -f "$WORK_ROOT/repo/engine/scripts/build_ipa_from_nsp.py" ]; then
+            echo "Running NX2Apple engine sync (seedds/nxnative + patches/)..."
+            (cd "$WORK_ROOT/repo" && python3 tools/engine.py sync)
+          fi
 
           if [ -f "$WORK_ROOT/repo/engine/scripts/build_ipa_from_nsp.py" ]; then
             ENGINE_DIR="$WORK_ROOT/repo/engine"
@@ -120,6 +139,7 @@ jobs:
             ENGINE_DIR="$WORK_ROOT/repo"
           else
             echo "Error: scripts/build_ipa_from_nsp.py not found in ${{ inputs.engine_repo }}"
+            ls -la "$WORK_ROOT/repo"
             exit 1
           fi
 
@@ -227,12 +247,15 @@ jobs:
             mv "$LAUNCHER.bak" "$LAUNCHER"
           fi
 
-      - name: 6. Prepare prod.keys & download Base + Update 1.3.0
+      - name: 6. Prepare prod.keys & download Base + Update 1.3.0 from Secrets
         env:
           PROD_KEYS: ${{ secrets.PROD_KEYS }}
           PROD_KEYS_B64: ${{ secrets.PROD_KEYS_B64 }}
-          BASE_URL: ${{ inputs.base_url }}
-          UPDATE_URL: ${{ inputs.update_url }}
+          SECRET_BASE_URL: ${{ secrets.BASE_URL }}
+          SECRET_UPDATE_URL: ${{ secrets.UPDATE_URL }}
+          SECRET_DLC_URL: ${{ secrets.DLC_URL }}
+          INPUT_BASE_URL: ${{ inputs.base_url }}
+          INPUT_UPDATE_URL: ${{ inputs.update_url }}
           GOFILE_TOKEN: ${{ secrets.GOFILE_TOKEN }}
         run: |
           set -euo pipefail
@@ -240,51 +263,112 @@ jobs:
           KEYS_FILE="$WORK_ROOT/prod.keys"
           mkdir -p "$NSP_DIR"
 
-          if [ -n "${PROD_KEYS:-}" ]; then
-            printf '%s\n' "$PROD_KEYS" > "$KEYS_FILE"
-          elif [ -n "${PROD_KEYS_B64:-}" ]; then
-            printf '%s' "$PROD_KEYS_B64" | base64 --decode > "$KEYS_FILE"
-          else
-            echo "Error: Missing PROD_KEYS or PROD_KEYS_B64 repository secret!"
+          trim_str() {
+            printf '%s' "$1" | tr -d '\r\n' | sed 's/^[[:space:]]*//;s/[[:space:]]*$//'
+          }
+
+          BASE_URL="$(trim_str "${INPUT_BASE_URL:-${SECRET_BASE_URL:-}}")"
+          UPDATE_URL="$(trim_str "${INPUT_UPDATE_URL:-${SECRET_UPDATE_URL:-}}")"
+          DLC_URL="$(trim_str "${SECRET_DLC_URL:-}")"
+
+          if [ -z "$BASE_URL" ]; then
+            echo "Error: Thiếu Secret BASE_URL (hoặc input base_url)!"
+            exit 1
+          fi
+          if [ -z "$UPDATE_URL" ]; then
+            echo "Error: Thiếu Secret UPDATE_URL (Pokemon Brilliant Diamond cần Update 1.3.0 / v393216)!"
             exit 1
           fi
 
-          # Normalize prod.keys format safely
+          # Prepare prod.keys (supports raw secret, base64 secret, or URL)
+          if [ -n "${PROD_KEYS:-}" ]; then
+            if printf '%s' "$PROD_KEYS" | grep -Eq '^https?://'; then
+              curl -fsSL "$(trim_str "$PROD_KEYS")" -o "$KEYS_FILE"
+            else
+              printf '%s\n' "$PROD_KEYS" > "$KEYS_FILE"
+            fi
+          elif [ -n "${PROD_KEYS_B64:-}" ]; then
+            printf '%s' "$PROD_KEYS_B64" | tr -d '\r\n ' | base64 --decode > "$KEYS_FILE"
+          else
+            echo "Error: Thiếu Secret PROD_KEYS hoặc PROD_KEYS_B64!"
+            exit 1
+          fi
+
           python3 - "$KEYS_FILE" <<'PYEOF'
           import sys
           p = sys.argv[1]
           lines = [l.strip() for l in open(p, "r", encoding="utf-8", errors="ignore") if "=" in l and not l.strip().startswith("#")]
+          if len(lines) < 20:
+              raise SystemExit(f"Error: prod.keys chỉ có {len(lines)} dòng hợp lệ — kiểm tra lại Secret PROD_KEYS!")
           open(p, "w", encoding="utf-8").write("\n".join(lines) + "\n")
           print(f"Loaded {len(lines)} keys into prod.keys")
           PYEOF
 
           download_file() {
-            local url="$1"
+            local raw_url="$1"
             local out_dir="$2"
+            local label="$3"
             mkdir -p "$out_dir"
+
+            # Auto-convert Pixeldrain page URL to direct API URL
+            local url="$raw_url"
+            if echo "$url" | grep -Eq 'pixeldrain\.com/u/[A-Za-z0-9]+'; then
+              local pid
+              pid="$(echo "$url" | sed -E 's|.*pixeldrain\.com/u/([A-Za-z0-9]+).*|\1|')"
+              url="https://pixeldrain.com/api/file/${pid}"
+            fi
+
+            echo "=== Downloading $label ==="
             if echo "$url" | grep -qi "gofile.io"; then
-              echo "Downloading from Gofile: $url"
               GF_DOWNLOAD_DIR="$out_dir" python3 "$HOME/gofile-downloader/gofile-downloader.py" "$url"
             elif echo "$url" | grep -qi "drive.google.com"; then
-              echo "Downloading from Google Drive: $url"
               (cd "$out_dir" && gdown --fuzzy "$url")
             else
-              echo "Downloading via aria2c: $url"
-              aria2c -x 16 -s 16 --file-allocation=none --content-disposition=true -d "$out_dir" "$url"
+              aria2c -x 16 -s 16 --max-tries=5 --retry-wait=5 --allow-overwrite=true \
+                --file-allocation=none --content-disposition=true -d "$out_dir" "$url"
             fi
+
+            # Verify downloaded file is non-empty and not an HTML error page
+            local count
+            count="$(find "$out_dir" -type f | wc -l | tr -d ' ')"
+            if [ "$count" -eq 0 ]; then
+              echo "Error: Không tải được file nào cho $label!"
+              exit 1
+            fi
+            find "$out_dir" -type f | while read -r f; do
+              if file "$f" | grep -qi "HTML document"; then
+                echo "Error: File tải về cho $label là trang HTML lỗi (link hết hạn hoặc chưa mở quyền công khai): $f"
+                exit 1
+              fi
+            done
           }
 
-          download_file "$BASE_URL" "$NSP_DIR/base"
-          download_file "$UPDATE_URL" "$NSP_DIR/update"
+          download_file "$BASE_URL" "$NSP_DIR/base" "BASE"
+          download_file "$UPDATE_URL" "$NSP_DIR/update" "UPDATE 1.3.0"
+          if [ -n "$DLC_URL" ]; then
+            download_file "$DLC_URL" "$NSP_DIR/dlc" "DLC"
+          fi
 
-          # Extract archives if user uploaded .zip/.7z/.rar, then flatten .nsp/.xci/.nsz into $NSP_DIR
+          # Extract archives if uploaded as .zip/.7z
           find "$NSP_DIR" -type f \( -iname '*.zip' -o -iname '*.7z' \) | while read -r arc; do
             echo "Extracting archive: $arc"
             7z x -y -o"$NSP_DIR" "$arc"
             rm -f "$arc"
           done
 
-          find "$NSP_DIR/base" "$NSP_DIR/update" -type f \( -iname '*.nsp' -o -iname '*.xci' \) -exec mv -f {} "$NSP_DIR/" \; 2>/dev/null || true
+          # Flatten .nsp / .xci files into $NSP_DIR
+          find "$NSP_DIR" -mindepth 2 -type f \( -iname '*.nsp' -o -iname '*.xci' \) -exec mv -f {} "$NSP_DIR/" \; 2>/dev/null || true
+
+          if find "$NSP_DIR" -type f \( -iname '*.nsz' -o -iname '*.xcz' \) | grep -q .; then
+            echo "Error: Phát hiện file nén .nsz/.xcz — hãy giải nén sang .nsp/.xci trước khi build!"
+            exit 1
+          fi
+
+          NSP_COUNT="$(find "$NSP_DIR" -maxdepth 1 -type f \( -iname '*.nsp' -o -iname '*.xci' \) | wc -l | tr -d ' ')"
+          if [ "$NSP_COUNT" -lt 2 ]; then
+            echo "Warning: Chỉ thấy $NSP_COUNT file .nsp/.xci trong $NSP_DIR (Pokemon Brilliant Diamond cần Base + Update 1.3.0)."
+          fi
+
           echo "=== Files ready in $NSP_DIR ==="
           ls -lh "$NSP_DIR"
 
@@ -302,7 +386,7 @@ jobs:
             EXTRA_FLAGS="$EXTRA_FLAGS --allow-other-metal"
           fi
 
-          # Universal single-IPA: DO NOT bake DM_PROF_TEX_BC_CPU or DM_ALIAS_SIZE
+          # Universal single-IPA: NEVER bake DM_PROF_TEX_BC_CPU or hardcode DM_ALIAS_SIZE
           python3 "$ENGINE_DIR/scripts/build_ipa_from_nsp.py" \
             "$NSP_DIR" \
             -k "$KEYS_FILE" \
@@ -310,15 +394,15 @@ jobs:
             $EXTRA_FLAGS
 
           # Locate built IPA and RomFS.img
-          BUILT_IPA="$(find "$NSP_DIR" "$ENGINE_DIR" "$WORK_ROOT" -maxdepth 4 -type f -name '*.ipa' | head -n 1 || true)"
-          BUILT_ROMFS="$(find "$NSP_DIR" "$ENGINE_DIR" "$WORK_ROOT" -maxdepth 5 -type f \( -iname 'RomFS.img' -o -iname 'romfs.img' \) | head -n 1 || true)"
+          BUILT_IPA="$(find "$NSP_DIR" "$ENGINE_DIR" "$WORK_ROOT" -maxdepth 5 -type f -name '*.ipa' | head -n 1 || true)"
+          BUILT_ROMFS="$(find "$NSP_DIR" "$ENGINE_DIR" "$WORK_ROOT" -maxdepth 6 -type f \( -iname 'RomFS.img' -o -iname 'romfs.img' \) | head -n 1 || true)"
 
           if [ -z "$BUILT_IPA" ] || [ ! -f "$BUILT_IPA" ]; then
-            echo "Error: Built .ipa not found!"
+            echo "Error: Không tìm thấy file .ipa sau khi build!"
             exit 1
           fi
           if [ -z "$BUILT_ROMFS" ] || [ ! -f "$BUILT_ROMFS" ]; then
-            echo "Error: Separate RomFS.img not found!"
+            echo "Error: Không tìm thấy file RomFS.img tách riêng sau khi build!"
             exit 1
           fi
 
@@ -344,36 +428,47 @@ jobs:
       - name: 8. Upload IPA + romfs.img to Gofile
         env:
           GOFILE_TOKEN: ${{ secrets.GOFILE_TOKEN }}
-          GOFILE_FOLDER_ID: ${{ inputs.gofile_folder_id }}
+          SECRET_GOFILE_FOLDER_ID: ${{ secrets.GOFILE_FOLDER_ID }}
+          INPUT_GOFILE_FOLDER_ID: ${{ inputs.gofile_folder_id }}
         run: |
           set -euo pipefail
+
+          GOFILE_FOLDER_ID="${INPUT_GOFILE_FOLDER_ID:-${SECRET_GOFILE_FOLDER_ID:-}}"
+
+          # Query best Gofile server with safe fallback
+          GF_SERVER="$(curl -fsSL https://api.gofile.io/servers 2>/dev/null | jq -r '.data.servers[0].name // empty' || true)"
+          if [ -n "$GF_SERVER" ]; then
+            GF_UPLOAD_URL="https://${GF_SERVER}.gofile.io/contents/uploadfile"
+          else
+            GF_UPLOAD_URL="https://upload.gofile.io/uploadfile"
+          fi
+          echo "Using Gofile endpoint: $GF_UPLOAD_URL"
 
           # Bash 3.2-safe Gofile upload helper (no empty array expansion)
           gf_upload() {
             local file_path="$1"
             local folder_id="${2:-}"
-            local url="https://upload.gofile.io/uploadfile"
 
             if [ -n "${GOFILE_TOKEN:-}" ] && [ -n "$folder_id" ]; then
-              curl --fail --silent --show-error --retry 3 \
+              curl --fail --silent --show-error --retry 3 --retry-delay 5 \
                 -H "Authorization: Bearer ${GOFILE_TOKEN}" \
                 -F "folderId=${folder_id}" \
                 -F "file=@${file_path}" \
-                "$url"
+                "$GF_UPLOAD_URL"
             elif [ -n "${GOFILE_TOKEN:-}" ]; then
-              curl --fail --silent --show-error --retry 3 \
+              curl --fail --silent --show-error --retry 3 --retry-delay 5 \
                 -H "Authorization: Bearer ${GOFILE_TOKEN}" \
                 -F "file=@${file_path}" \
-                "$url"
+                "$GF_UPLOAD_URL"
             elif [ -n "$folder_id" ]; then
-              curl --fail --silent --show-error --retry 3 \
+              curl --fail --silent --show-error --retry 3 --retry-delay 5 \
                 -F "folderId=${folder_id}" \
                 -F "file=@${file_path}" \
-                "$url"
+                "$GF_UPLOAD_URL"
             else
-              curl --fail --silent --show-error --retry 3 \
+              curl --fail --silent --show-error --retry 3 --retry-delay 5 \
                 -F "file=@${file_path}" \
-                "$url"
+                "$GF_UPLOAD_URL"
             fi
           }
 
@@ -392,12 +487,12 @@ jobs:
           {
             echo "## Pokémon Brilliant Diamond (1.3.0) — iOS Build Ready"
             echo ""
-            echo "- **IPA (`${GAME_SLUG}.ipa`)**: ${IPA_LINK}"
-            echo "- **RomFS (`romfs.img`)**: ${ROMFS_LINK}"
+            echo "- **IPA (\`${GAME_SLUG}.ipa\`)**: ${IPA_LINK}"
+            echo "- **RomFS (\`romfs.img\`)**: ${ROMFS_LINK}"
             echo ""
             echo "### Cách cài đặt nhanh"
             echo "1. Cài file \`${GAME_SLUG}.ipa\` vào máy."
-            echo "2. Chép file \`romfs.img\` (giữ nguyên chữ thường) vào thư mục \`Documents/romfs.img\` của app."
+            echo "2. Chép file \`romfs.img\` (giữ nguyên chữ thường) vào \`Documents/romfs.img\` của app."
           } >> "$GITHUB_STEP_SUMMARY"
 
           echo "========================================="
