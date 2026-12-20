@@ -286,7 +286,11 @@ jobs:
             if echo "$url" | grep -qi "gofile.io"; then
               GF_DOWNLOAD_DIR="$out_dir" python3 "$HOME/gofile-downloader/gofile-downloader.py" "$url"
             elif echo "$url" | grep -qi "drive.google.com"; then
-              (cd "$out_dir" && gdown --fuzzy "$url")
+              if echo "$url" | grep -qi "/folders/"; then
+                (cd "$out_dir" && gdown --folder --retries 3 "$url")
+              else
+                (cd "$out_dir" && gdown --retries 3 "$url")
+              fi
             else
               aria2c -x 16 -s 16 --max-tries=5 --retry-wait=5 --allow-overwrite=true \
                 --file-allocation=none --content-disposition=true -d "$out_dir" "$url"
@@ -350,7 +354,6 @@ jobs:
 
           pairs = extract_pairs(raw)
           if len(pairs) < 20:
-              # Try Base64 decoding in case Base64 was pasted directly into PROD_KEYS
               compact = re.sub(r'\s+', '', raw)
               try:
                   decoded = base64.b64decode(compact).decode("utf-8", errors="ignore")
