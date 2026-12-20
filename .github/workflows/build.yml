@@ -1,1 +1,406 @@
+name: Build Pokemon Brilliant Diamond (iOS Separate RomFS -> Gofile)
 
+on:
+  workflow_dispatch:
+    inputs:
+      base_url:
+        description: "Link Base NSP/XCI (Gofile / Google Drive / Direct URL)"
+        required: true
+        type: string
+      update_url:
+        description: "Link Update 1.3.0 (v393216) NSP (Gofile / Google Drive / Direct URL)"
+        required: true
+        type: string
+      gofile_folder_id:
+        description: "Gofile Folder ID (tuỳ chọn, để trống sẽ tự tạo link mới)"
+        required: false
+        default: ""
+        type: string
+      engine_repo:
+        description: "Repo build (mặc định LNPANDY/NX2Apple)"
+        required: false
+        default: "LNPANDY/NX2Apple"
+        type: string
+
+concurrency:
+  group: build-pokemon-bdsp-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  TITLE_ID: "0100000011D90000"
+  GAME_SLUG: "PokemonBrilliantDiamond_1.3.0_Miao"
+  HOMEBREW_NO_AUTO_UPDATE: "1"
+  HOMEBREW_NO_INSTALL_CLEANUP: "1"
+  HOMEBREW_NO_INSTALLED_DEPENDENTS_CHECK: "1"
+
+jobs:
+  build-ios-port:
+    runs-on: macos-15
+    timeout-minutes: 240
+
+    steps:
+      - name: 1. Free runner disk space
+        run: |
+          set -euo pipefail
+          echo "=== Disk before cleanup ==="
+          df -h /
+          sudo rm -rf \
+            /Applications/Android* \
+            /Applications/Firefox* \
+            /Applications/Google\ Chrome* \
+            /Applications/Microsoft\ Edge* \
+            /Applications/Visual\ Studio\ Code* \
+            /Library/Developer/CoreSimulator/Profiles/Runtimes/* \
+            /usr/local/lib/android \
+            /Users/runner/.rustup \
+            /Users/runner/.cargo \
+            /Users/runner/.gradle \
+            /Users/runner/.m2 || true
+          echo "=== Disk after cleanup ==="
+          df -h /
+
+      - name: 2. Select newest Xcode & verify Metal Toolchain
+        run: |
+          set -euo pipefail
+          XCODE_APP="$(ls -d /Applications/Xcode_27*.app /Applications/Xcode*.app 2>/dev/null | sort -V | tail -n 1 || true)"
+          if [ -n "$XCODE_APP" ]; then
+            echo "Selecting Xcode: $XCODE_APP"
+            sudo xcode-select -s "$XCODE_APP/Contents/Developer"
+          fi
+          xcodebuild -version
+          xcrun --sdk iphoneos --show-sdk-version
+
+          if ! xcrun -f metal >/dev/null 2>&1; then
+            echo "Metal toolchain missing, attempting xcodebuild -downloadComponent MetalToolchain..."
+            LOG_FILE="/tmp/metal_dl.log"
+            xcodebuild -downloadComponent MetalToolchain 2>&1 | tee "$LOG_FILE" || true
+            if ! xcrun -f metal >/dev/null 2>&1; then
+              DMG_PATH="$(grep -Eo '/[^ ]+com_apple_MobileAsset_MetalToolchain/[^ ]+\.dmg' "$LOG_FILE" | tail -n 1 || true)"
+              if [ -z "$DMG_PATH" ]; then
+                DMG_PATH="$(find /System/Library/AssetsV2 /Library/Developer -name '*.dmg' 2>/dev/null | grep -i MetalToolchain | head -n 1 || true)"
+              fi
+              if [ -n "$DMG_PATH" ] && [ -f "$DMG_PATH" ]; then
+                echo "Manually mounting MetalToolchain DMG: $DMG_PATH"
+                hdiutil attach "$DMG_PATH" -nobrowse -quiet || true
+              fi
+            fi
+          fi
+          xcrun -f metal || echo "Warning: xcrun -f metal not found, will rely on --allow-other-metal if supported"
+
+      - name: 3. Install required build & download tools
+        run: |
+          set -euo pipefail
+          MISSING=""
+          for pkg in xcodegen zstd spirv-cross glslang aria2 jq; do
+            if ! command -v "$pkg" >/dev/null 2>&1 && ! brew list --formula "$pkg" >/dev/null 2>&1; then
+              MISSING="$MISSING $pkg"
+            fi
+          done
+          if [ -n "$MISSING" ]; then
+            echo "Installing missing Homebrew packages:$MISSING"
+            brew install $MISSING
+          fi
+
+          python3 -m pip install --break-system-packages --quiet gdown requests
+          if [ ! -d "$HOME/gofile-downloader" ]; then
+            git clone --depth 1 https://github.com/ltsdw/gofile-downloader.git "$HOME/gofile-downloader"
+          fi
+          python3 -m pip install --break-system-packages --quiet -r "$HOME/gofile-downloader/requirements.txt" || true
+
+      - name: 4. Clone NX2Apple / nxnative engine
+        run: |
+          set -euo pipefail
+          WORK_ROOT="$RUNNER_TEMP/work"
+          mkdir -p "$WORK_ROOT"
+          git clone --depth 1 --recurse-submodules "https://github.com/${{ inputs.engine_repo }}.git" "$WORK_ROOT/repo"
+
+          if [ -f "$WORK_ROOT/repo/engine/scripts/build_ipa_from_nsp.py" ]; then
+            ENGINE_DIR="$WORK_ROOT/repo/engine"
+          elif [ -f "$WORK_ROOT/repo/scripts/build_ipa_from_nsp.py" ]; then
+            ENGINE_DIR="$WORK_ROOT/repo"
+          else
+            echo "Error: scripts/build_ipa_from_nsp.py not found in ${{ inputs.engine_repo }}"
+            exit 1
+          fi
+
+          echo "ENGINE_DIR=$ENGINE_DIR" >> "$GITHUB_ENV"
+          echo "WORK_ROOT=$WORK_ROOT" >> "$GITHUB_ENV"
+          echo "Resolved ENGINE_DIR=$ENGINE_DIR"
+          ls -la "$ENGINE_DIR/dm/games/$TITLE_ID" || echo "Note: profile folder check complete"
+
+      - name: 5. Apply Miao Pastel Pink Launcher UI & Credit
+        run: |
+          set -euo pipefail
+          LAUNCHER="$ENGINE_DIR/dm/ios/Sources/Launcher.swift"
+          if [ ! -f "$LAUNCHER" ]; then
+            echo "Launcher.swift not found at $LAUNCHER, skipping SwiftUI credit patch"
+            exit 0
+          fi
+
+          cp "$LAUNCHER" "$LAUNCHER.bak"
+
+          python3 - "$LAUNCHER" <<'PYEOF'
+          import sys, re
+
+          path = sys.argv[1]
+          src = open(path, "r", encoding="utf-8").read()
+
+          miao_snippet = '''
+          // MARK: - Miao Pastel Pink Credit UI
+          private struct MiaoCatIcon: Shape {
+              func path(in rect: CGRect) -> Path {
+                  var p = Path()
+                  let w = rect.width, h = rect.height
+                  p.move(to: CGPoint(x: w * 0.20, y: h * 0.42))
+                  p.addLine(to: CGPoint(x: w * 0.14, y: h * 0.12))
+                  p.addLine(to: CGPoint(x: w * 0.38, y: h * 0.28))
+                  p.addQuadCurve(to: CGPoint(x: w * 0.62, y: h * 0.28), control: CGPoint(x: w * 0.50, y: h * 0.24))
+                  p.addLine(to: CGPoint(x: w * 0.86, y: h * 0.12))
+                  p.addLine(to: CGPoint(x: w * 0.80, y: h * 0.42))
+                  p.addQuadCurve(to: CGPoint(x: w * 0.50, y: h * 0.88), control: CGPoint(x: w * 0.90, y: h * 0.84))
+                  p.addQuadCurve(to: CGPoint(x: w * 0.20, y: h * 0.42), control: CGPoint(x: w * 0.10, y: h * 0.84))
+                  p.closeSubpath()
+                  return p
+              }
+          }
+
+          private struct MiaoCreditBanner: View {
+              var body: some View {
+                  Link(destination: URL(string: "https://discord.com/users/893716299014873088")!) {
+                      HStack(spacing: 8) {
+                          MiaoCatIcon()
+                              .fill(Color(red: 0.96, green: 0.52, blue: 0.72))
+                              .frame(width: 20, height: 20)
+                          Text("Port By Miaomiaocute nè")
+                              .font(.footnote.weight(.semibold))
+                              .foregroundColor(Color(red: 0.58, green: 0.16, blue: 0.36))
+                      }
+                      .padding(.horizontal, 14)
+                      .padding(.vertical, 8)
+                      .background(
+                          RoundedRectangle(cornerRadius: 14, style: .continuous)
+                              .fill(Color(red: 1.0, green: 0.92, blue: 0.96))
+                      )
+                      .overlay(
+                          RoundedRectangle(cornerRadius: 14, style: .continuous)
+                              .stroke(Color(red: 0.96, green: 0.68, blue: 0.81), lineWidth: 1)
+                      )
+                  }
+                  .frame(maxWidth: .infinity, alignment: .center)
+                  .listRowBackground(Color.clear)
+              }
+          }
+
+          private struct MiaoPinkBackgroundModifier: ViewModifier {
+              func body(content: Content) -> some View {
+                  content
+                      .scrollContentBackground(.hidden)
+                      .background(Color(red: 1.0, green: 0.95, blue: 0.97).ignoresSafeArea())
+              }
+          }
+          '''
+
+          if "MiaoCreditBanner" not in src:
+              src = src + "\n" + miao_snippet
+              patched = False
+              for pattern in [
+                  r'(Form\s*\{)',
+                  r'(List\s*\{)',
+              ]:
+                  if re.search(pattern, src):
+                      src = re.sub(pattern, r'\1\n                Section { MiaoCreditBanner() }', src, count=1)
+                      patched = True
+                      break
+              if patched:
+                  src = re.sub(r'(\.navigationTitle\([^\n]+\))', r'\1\n            .modifier(MiaoPinkBackgroundModifier())', src, count=1)
+                  open(path, "w", encoding="utf-8").write(src)
+                  print("Injected Miao pastel pink credit UI into Launcher.swift")
+              else:
+                  print("No Form/List anchor matched; keeping clean Launcher.swift")
+          PYEOF
+
+          if xcrun swiftc -parse "$LAUNCHER"; then
+            echo "Launcher.swift syntax check PASSED"
+            rm -f "$LAUNCHER.bak"
+          else
+            echo "Launcher.swift syntax check FAILED, restoring original backup"
+            mv "$LAUNCHER.bak" "$LAUNCHER"
+          fi
+
+      - name: 6. Prepare prod.keys & download Base + Update 1.3.0
+        env:
+          PROD_KEYS: ${{ secrets.PROD_KEYS }}
+          PROD_KEYS_B64: ${{ secrets.PROD_KEYS_B64 }}
+          BASE_URL: ${{ inputs.base_url }}
+          UPDATE_URL: ${{ inputs.update_url }}
+          GOFILE_TOKEN: ${{ secrets.GOFILE_TOKEN }}
+        run: |
+          set -euo pipefail
+          NSP_DIR="$WORK_ROOT/nsp"
+          KEYS_FILE="$WORK_ROOT/prod.keys"
+          mkdir -p "$NSP_DIR"
+
+          if [ -n "${PROD_KEYS:-}" ]; then
+            printf '%s\n' "$PROD_KEYS" > "$KEYS_FILE"
+          elif [ -n "${PROD_KEYS_B64:-}" ]; then
+            printf '%s' "$PROD_KEYS_B64" | base64 --decode > "$KEYS_FILE"
+          else
+            echo "Error: Missing PROD_KEYS or PROD_KEYS_B64 repository secret!"
+            exit 1
+          fi
+
+          # Normalize prod.keys format safely
+          python3 - "$KEYS_FILE" <<'PYEOF'
+          import sys
+          p = sys.argv[1]
+          lines = [l.strip() for l in open(p, "r", encoding="utf-8", errors="ignore") if "=" in l and not l.strip().startswith("#")]
+          open(p, "w", encoding="utf-8").write("\n".join(lines) + "\n")
+          print(f"Loaded {len(lines)} keys into prod.keys")
+          PYEOF
+
+          download_file() {
+            local url="$1"
+            local out_dir="$2"
+            mkdir -p "$out_dir"
+            if echo "$url" | grep -qi "gofile.io"; then
+              echo "Downloading from Gofile: $url"
+              GF_DOWNLOAD_DIR="$out_dir" python3 "$HOME/gofile-downloader/gofile-downloader.py" "$url"
+            elif echo "$url" | grep -qi "drive.google.com"; then
+              echo "Downloading from Google Drive: $url"
+              (cd "$out_dir" && gdown --fuzzy "$url")
+            else
+              echo "Downloading via aria2c: $url"
+              aria2c -x 16 -s 16 --file-allocation=none --content-disposition=true -d "$out_dir" "$url"
+            fi
+          }
+
+          download_file "$BASE_URL" "$NSP_DIR/base"
+          download_file "$UPDATE_URL" "$NSP_DIR/update"
+
+          # Extract archives if user uploaded .zip/.7z/.rar, then flatten .nsp/.xci/.nsz into $NSP_DIR
+          find "$NSP_DIR" -type f \( -iname '*.zip' -o -iname '*.7z' \) | while read -r arc; do
+            echo "Extracting archive: $arc"
+            7z x -y -o"$NSP_DIR" "$arc"
+            rm -f "$arc"
+          done
+
+          find "$NSP_DIR/base" "$NSP_DIR/update" -type f \( -iname '*.nsp' -o -iname '*.xci' \) -exec mv -f {} "$NSP_DIR/" \; 2>/dev/null || true
+          echo "=== Files ready in $NSP_DIR ==="
+          ls -lh "$NSP_DIR"
+
+          echo "NSP_DIR=$NSP_DIR" >> "$GITHUB_ENV"
+          echo "KEYS_FILE=$KEYS_FILE" >> "$GITHUB_ENV"
+
+      - name: 7. Build Universal iOS IPA (--romfs separate)
+        run: |
+          set -euo pipefail
+          BUILD_OUT="$WORK_ROOT/out"
+          mkdir -p "$BUILD_OUT"
+
+          EXTRA_FLAGS=""
+          if python3 "$ENGINE_DIR/scripts/build_ipa_from_nsp.py" --help 2>&1 | grep -q -- "--allow-other-metal"; then
+            EXTRA_FLAGS="$EXTRA_FLAGS --allow-other-metal"
+          fi
+
+          # Universal single-IPA: DO NOT bake DM_PROF_TEX_BC_CPU or DM_ALIAS_SIZE
+          python3 "$ENGINE_DIR/scripts/build_ipa_from_nsp.py" \
+            "$NSP_DIR" \
+            -k "$KEYS_FILE" \
+            --romfs separate \
+            $EXTRA_FLAGS
+
+          # Locate built IPA and RomFS.img
+          BUILT_IPA="$(find "$NSP_DIR" "$ENGINE_DIR" "$WORK_ROOT" -maxdepth 4 -type f -name '*.ipa' | head -n 1 || true)"
+          BUILT_ROMFS="$(find "$NSP_DIR" "$ENGINE_DIR" "$WORK_ROOT" -maxdepth 5 -type f \( -iname 'RomFS.img' -o -iname 'romfs.img' \) | head -n 1 || true)"
+
+          if [ -z "$BUILT_IPA" ] || [ ! -f "$BUILT_IPA" ]; then
+            echo "Error: Built .ipa not found!"
+            exit 1
+          fi
+          if [ -z "$BUILT_ROMFS" ] || [ ! -f "$BUILT_ROMFS" ]; then
+            echo "Error: Separate RomFS.img not found!"
+            exit 1
+          fi
+
+          # Stamp NSHumanReadableCopyright in .app/Info.plist cleanly
+          REPACK_DIR="$WORK_ROOT/repack"
+          rm -rf "$REPACK_DIR" && mkdir -p "$REPACK_DIR"
+          unzip -q "$BUILT_IPA" -d "$REPACK_DIR"
+          APP_DIR="$(find "$REPACK_DIR/Payload" -maxdepth 1 -name '*.app' | head -n 1)"
+          if [ -n "$APP_DIR" ] && [ -f "$APP_DIR/Info.plist" ]; then
+            /usr/libexec/PlistBuddy -c "Set :NSHumanReadableCopyright 'Port By Miaomiaocute nè'" "$APP_DIR/Info.plist" 2>/dev/null || \
+            /usr/libexec/PlistBuddy -c "Add :NSHumanReadableCopyright string 'Port By Miaomiaocute nè'" "$APP_DIR/Info.plist"
+          fi
+
+          FINAL_IPA="$BUILD_OUT/${GAME_SLUG}.ipa"
+          FINAL_ROMFS="$BUILD_OUT/romfs.img"
+          (cd "$REPACK_DIR" && zip -qry -1 "$FINAL_IPA" Payload)
+          mv -f "$BUILT_ROMFS" "$FINAL_ROMFS"
+
+          echo "FINAL_IPA=$FINAL_IPA" >> "$GITHUB_ENV"
+          echo "FINAL_ROMFS=$FINAL_ROMFS" >> "$GITHUB_ENV"
+          ls -lh "$BUILD_OUT"
+
+      - name: 8. Upload IPA + romfs.img to Gofile
+        env:
+          GOFILE_TOKEN: ${{ secrets.GOFILE_TOKEN }}
+          GOFILE_FOLDER_ID: ${{ inputs.gofile_folder_id }}
+        run: |
+          set -euo pipefail
+
+          # Bash 3.2-safe Gofile upload helper (no empty array expansion)
+          gf_upload() {
+            local file_path="$1"
+            local folder_id="${2:-}"
+            local url="https://upload.gofile.io/uploadfile"
+
+            if [ -n "${GOFILE_TOKEN:-}" ] && [ -n "$folder_id" ]; then
+              curl --fail --silent --show-error --retry 3 \
+                -H "Authorization: Bearer ${GOFILE_TOKEN}" \
+                -F "folderId=${folder_id}" \
+                -F "file=@${file_path}" \
+                "$url"
+            elif [ -n "${GOFILE_TOKEN:-}" ]; then
+              curl --fail --silent --show-error --retry 3 \
+                -H "Authorization: Bearer ${GOFILE_TOKEN}" \
+                -F "file=@${file_path}" \
+                "$url"
+            elif [ -n "$folder_id" ]; then
+              curl --fail --silent --show-error --retry 3 \
+                -F "folderId=${folder_id}" \
+                -F "file=@${file_path}" \
+                "$url"
+            else
+              curl --fail --silent --show-error --retry 3 \
+                -F "file=@${file_path}" \
+                "$url"
+            fi
+          }
+
+          echo "Uploading IPA: $FINAL_IPA"
+          IPA_RES="$(gf_upload "$FINAL_IPA" "${GOFILE_FOLDER_ID:-}")"
+          echo "$IPA_RES" | jq .
+          IPA_LINK="$(echo "$IPA_RES" | jq -r '.data.downloadPage // empty')"
+          PARENT_FOLDER="$(echo "$IPA_RES" | jq -r '.data.parentFolder // empty')"
+
+          TARGET_FOLDER="${GOFILE_FOLDER_ID:-$PARENT_FOLDER}"
+          echo "Uploading romfs.img to folder: ${TARGET_FOLDER:-new}"
+          ROMFS_RES="$(gf_upload "$FINAL_ROMFS" "${TARGET_FOLDER:-}")"
+          echo "$ROMFS_RES" | jq .
+          ROMFS_LINK="$(echo "$ROMFS_RES" | jq -r '.data.downloadPage // empty')"
+
+          {
+            echo "## Pokémon Brilliant Diamond (1.3.0) — iOS Build Ready"
+            echo ""
+            echo "- **IPA (`${GAME_SLUG}.ipa`)**: ${IPA_LINK}"
+            echo "- **RomFS (`romfs.img`)**: ${ROMFS_LINK}"
+            echo ""
+            echo "### Cách cài đặt nhanh"
+            echo "1. Cài file \`${GAME_SLUG}.ipa\` vào máy."
+            echo "2. Chép file \`romfs.img\` (giữ nguyên chữ thường) vào thư mục \`Documents/romfs.img\` của app."
+          } >> "$GITHUB_STEP_SUMMARY"
+
+          echo "========================================="
+          echo "IPA Gofile   : $IPA_LINK"
+          echo "RomFS Gofile : $ROMFS_LINK"
+          echo "========================================="
